@@ -1,0 +1,30 @@
+Sidecar Generator
+Copyright (c) 2026 UMUTOKYO
+
+This product is licensed under the MIT License (see LICENSE).
+
+--------------------------------------------------------------------------------
+Third-party tools
+--------------------------------------------------------------------------------
+
+Sidecar Generator invokes the following third-party command-line tools at
+runtime. They are NOT included in this source repository; the build process
+downloads them from each tool's distribution source (see scripts/fetch_vendor.sh and
+vendor/README.md) and bundles them into the macOS .app. Each tool remains under
+its own license:
+
+- ExifTool (Phil Harvey)
+    License: Artistic License / GNU GPL (dual-licensed)
+    Source:  https://exiftool.org/
+
+- ffprobe (part of FFmpeg)
+    License: GNU GPL v3 (the bundled osxexperts build is a GPL configuration)
+    Source:  https://www.osxexperts.net/  /  https://ffmpeg.org/
+
+- MediaInfo (MediaArea.net)
+    License: BSD 2-Clause
+    Source:  https://mediaarea.net/en/MediaInfo
+
+These tools are used unmodified, as separate executables invoked via
+subprocess. No third-party source code is incorporated into the Sidecar
+Generator source files.

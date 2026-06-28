@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Build artifacts
+dist/
+build/
+
+# Bundled third-party CLI binaries — fetched at build time, never committed.
+# Keep vendor/README.md (source URLs) but ignore the downloaded binaries.
+vendor/*
+!vendor/README.md
+
+# macOS
+.DS_Store
+
+# Editor / tooling
+.claude/

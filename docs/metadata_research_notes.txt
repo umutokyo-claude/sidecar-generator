@@ -1,0 +1,392 @@
+================================================================================
+Sidecar Generator — FUJIFILM GFX メタデータ技術リファレンス
+================================================================================
+
+FUJIFILM GFX ETERNA 55 (MXF) / GFX100 II (MOV) のメタデータ仕様と、
+Sidecar Generator における取り扱いをトピック別にまとめた技術リファレンス。
+記載の値・enum・タグ ID・結論は実機サンプルおよび公式仕様で確認したもの。
+
+================================================================================
+0. ファームウェアの取得元（FujiFilm:Version はファームウェアではない）
+================================================================================
+
+【結論】
+  MOV の FujiFilm:Version ("0130" 等) はカメラのファームウェアではなく、
+  MakerNote (メタデータ構造) の書式バージョンである。ファームとして
+  流用してはいけない。
+
+【根拠（3 つ独立に一致）】
+  1. ExifTool 定義: FujiFilm タグ 0x0000 = "Version" は MakerNote の書式版数
+     (FujiFilm.pm, group Camera, PrintConv 無し)。ファームではない。
+  2. 公式ファーム履歴: GFX100 II は 1.00/1.03/1.10/1.11/1.20 → 2.00… で、
+     "1.30" は実在しない。
+  3. 別機種で同値: GFX ETERNA 55 と GFX100 II が共に FujiFilm:Version="0130" を
+     返す (別カメラが同一ファームのはずがない = 共通の書式版数)。
+  GFX100 II / ETERNA の MOV を全タグ走査しても本物の Software/Firmware タグは
+  無い (あるのは Version "0130" と MovieStreamName "…0150" の書式版数だけ)。
+
+【取得方法】
+  - MOV: ファームは IFD0:Software / QuickTime:Software のみから取得。
+    どちらも無い ETERNA / GFX100 II の MOV では firmware は空になる。
+  - MXF: RDD18 の Encoded_Application_Version (mediainfo General track) から
+    取得。ETERNA は "v1.10"。これが信頼できる唯一のファーム取得元。
+
+================================================================================
+1. MXF (GFX ETERNA 55) メタデータ抽出パイプライン
+================================================================================
+
+GFX ETERNA 55 の MXF は SMPTE 380M ベースだが、FUJIFILM 独自データの取り出しは
+標準ツールだけでは完結しない。採用している 3 経路構成:
+
+  経路 A: FUJIFILM Private Set → MVTG → synthetic TIFF → ExifTool (JSON)
+    用途: MakerNote 由来の全項目 (FilmMode, Sharpness, NR, ColorTemp,
+          PeripheralLighting, ImageStabilization, 私的タグ 0x38xx 等)
+    実装: mxf_parser.py の _find_fujifilm_private_set() → _build_synthetic_tiff()
+          → _run_exiftool()。MVTG ヘッダは 0x14 バイト、内部 IFD オフセットは
+          +0x08 シフトした synthetic TIFF にリパックすることで ExifTool が
+          解釈可能になる
+
+  経路 B: ffprobe
+    用途: コンテナ・映像・音声の基本属性 (解像度・FPS・コーデック等)
+    実装: mxf_parser.py の _run_ffprobe()
+
+  経路 C: mediainfo (RDD18 Acquisition Metadata 補完)
+    用途: per-frame 系の Iris F/T 値、Focus 距離、Shutter angle、Lens 焦点
+          距離、AE モード、ND filter wheel 等
+    実装: mxf_parser.py の _run_mediainfo()
+    注意: 全文字列出力は bytes 受けて errors="replace" でデコードする
+          (日本語パス起因の UTF-8 デコード例外対策)
+
+すべて自己完結配布版 (vendor/) を PyInstaller の Resources/bin/ に同梱し、
+binaries.resolve() で取得する。Homebrew dylib は使わない。
+
+================================================================================
+2. MOV (GFX100 II) メタデータ抽出パイプライン
+================================================================================
+
+  経路: ExifTool (-G1 -u -U フラグ) で全グループのタグを取得
+
+  Apple ProApps Customcolor (Keys: グループ) を gamma/gamut の一次情報源にする:
+    com.fujifilm.bt709         → ("Normal", "Rec.709")
+    com.fujifilm.f-gamut.f-log → ("F-Log",   "F-Gamut")
+    com.fujifilm.f-gamut.f-log2 → ("F-Log2",  "F-Gamut")
+    com.fujifilm.f-cinegamut.f-log2 → ("F-Log2", "F-Gamut C")
+    com.fujifilm.hlg / .bt2100 → ("HLG", "BT.2100")
+    フォールバック: VideoRecordingMode 0x40 経路
+  ※ キー名どおり、F-Log2 C モードは gamma=f-log2 + gamut=f-cinegamut の組。
+    ガンマ転送曲線は F-Log2 で、"C" は色域 (F-Gamut C) を指す (F-Log の曲線は
+    F-Log / F-Log2 の 2 本のみ)。
+
+  Make/Model は IFD0 → Keys:AppleProappsManufacturer/Modelname →
+  QuickTime:Make/Model の順でフォールバック (GFX100 II MOV は -G1 環境で
+  EXIF: グループに出ない)
+
+================================================================================
+3. 記録フォーマット判別 (センサーモード)
+================================================================================
+
+FUJIFILM 私的タグ 0x3825 (FujiFilm_0x3825) の enum 値で一意に判別する。
+記録解像度からの逆引きは、公式 spec 上で同一解像度が複数モードに存在するため
+採用しない。
+
+  2049 → GF
+  2050 → Premista
+  2051 → 35mm
+  2052 → Anamorphic
+  2053 → Super35
+
+GFX ETERNA 55 の実機サンプルで全 5 記録モードを確認済み。schema の
+picture_mode.recording_format に格納し、DaVinci Resolve Custom "Recording Format"
+欄に書き出す。
+
+================================================================================
+4. Gamma / Gamut
+================================================================================
+
+MXF (GFX ETERNA 55) は VideoRecordingMode = 0x40 (F-Log2 C モード) を
+gamma="F-Log2" / color_gamut="F-Gamut C" に正規化する (ExifTool 未登録の本機専用値)。
+schema の picture_mode.gamma / picture_mode.color_gamut に格納。
+
+F-Log2 C はモード名であり、分解するとガンマ転送曲線は F-Log2、色域が F-Gamut C。
+ガンマ欄に "F-Log2C" は入れない (F-Log の曲線は F-Log / F-Log2 の 2 本のみで、
+"C" は色域側を指す。FUJIFILM 公式マニュアルの記載 "F-Log2 C : F-Log2 / F-Gamut C" と
+一致)。色域名は機種共通で **F-Gamut C** に統一する (Apple 表記の "f-cinegamut" は
+採用しない)。
+
+log 系撮影時の FilmMode ダミー値抑制 (重要):
+  GFX100 II は F-Log2 C 撮影時に FilmMode="F0/Standard (Provia)" と書く (機種固定ダミー)
+  GFX ETERNA 55 は F-Log/F-Log2/F-Log2 C 撮影時に FilmMode="Eterna" と書く (機種固定ダミー)
+  → gamma が "F-Log" で始まる場合は develop_fujifilm.film_mode = None に上書きする
+    (mxf_parser / mov_parser の両方に実装)
+
+================================================================================
+5. FilmSimulation
+================================================================================
+
+カラー 11 種 (Provia / Velvia / Astia / Classic Chrome / Classic Neg /
+PRO Neg.Hi / PRO Neg.Std / Eterna / Eterna Bleach Bypass / NN / Reala ACE 等):
+  → FilmMode タグで ExifTool が文字列化済み、そのまま採用
+
+B&W 系 9 種 (ACROS / ACROS+Ye / ACROS+R / ACROS+G /
+              Monochrome / Monochrome+Ye / Monochrome+R / Monochrome+G /
+              Sepia):
+  → FilmMode タグが消え、Saturation タグ (0x1003) の PrintConv ラベルで
+    逆引きする (_decode_bw_simulation())
+  → ExifTool の実出力ラベル基準でマッピングする (公式ドキュメントとは表記が
+    微妙に違うため、実機サンプルで実測したラベルを採用)
+
+DaVinci Resolve Custom "Look" 欄への短縮表記:
+  FilmSimulation 名がある場合は "Provia" "Velvia" "Eterna" 等のみ表示
+  ない場合は "Gamma / Gamut" を併記 ("F-Log2 / F-Gamut C" 等)
+
+================================================================================
+6. Sharpness / Noise Reduction の値変換
+================================================================================
+
+カメラ UI 値 = 内部記録値 + 4
+
+  内部 -4 (softest/weakest)  → UI 0
+  内部  0                    → UI +4
+
+実機サンプルで確認済み (基本形は内部 -4 → UI 0、シャープネス +4 / NR +4 の
+サンプルは内部 0 → UI +4)。build_sharpness_ui() / build_nr_ui() で +4 オフセット
+適用後に DaVinci Resolve Custom "Sharpness" / "Noise Reduction" 欄へ書く。
+
+================================================================================
+7. Aperture (T-stop vs F-stop)
+================================================================================
+
+FUJIFILM MakerNote は GF レンズ (シネレンズではない) 装着時にも
+IrisTNumber=256.0 という **センチネル値** を書き込む。
+
+  処理: T 値の現実範囲 (0 < T < 64) でフィルタ、範囲外なら f_number を採用
+  実装: build_aperture()
+  実例: GF50mm F3.5 装着時の IrisTNumber=256.0 / IrisFNumber=3.500044
+        → "F3.5" として書き出す
+
+================================================================================
+8. ND Filter (連続可変 ND)
+================================================================================
+
+SMPTE 規格上、ND の密度値そのものは記録されない。
+
+MXF 上の格納仕様:
+  LocalTag    : 0x8103 (NeutralDensityFilterWheelSetting, RDD18 §5.4.5)
+  UL          : 06.0E.2B.34.01.01.01.0D.04.20.01.03.01.04.00.00
+  Data type   : UINT16 (2 バイト) — denominator のみ
+                (numerator は SMPTE 仕様で 1 が暗黙的に補完される)
+  mediainfo の表示: "1/N" 形式 (例: value=2 → "1/2", value=3 → "1/3")
+
+実機サンプルでの挙動:
+  カメラ UI 上で ND 0.6 → 0.9 を 21 段階 (0.015 刻み) で振った 21 クリップ:
+    10 本: value=2 → カメラ UI 表示は 0.600〜0.735 相当
+    11 本: value=3 → カメラ UI 表示は 0.750〜0.900 相当
+  → カメラは UI 上は 0.015 刻みで連続表示するが、MXF には
+    **0.3 刻み (1=ND0.3 / 2=ND0.6 / 3=ND0.9) に丸めた段数しか書かない**
+  → 21 段階の細かい刻みは原理的に MXF メタデータから復元できない
+
+実装:
+  _convert_nd_filter() で "1/N" → str(round(N * 0.3, 3)) に変換
+    "1/1" → "0.300"
+    "1/2" → "0.600"
+    "1/3" → "0.900"
+    "1/4" → "1.200"
+  DaVinci Resolve Custom "Internal ND" 欄に直接書き出す
+
+規格レベルの裏取り:
+  SMPTE RDD18:2021 §5.4.5 / EBU TECH 3349 / SMPTE Metadata Registers を
+  確認した結果、NeutralDensityFilterWheelSetting 以外に ND 密度値を直接
+  記録できる規格化要素は存在しない。ARRI / Canon 等各社のシネマカメラも、
+  標準フィールドには 0.1 ステップ精度で書けない。RDD18 §6 が許容する
+  User-Defined Acquisition Metadata Set に独自 UL で書く拡張は理論上可能だが、
+  FUJIFILM の現行 firmware では未実装。
+
+================================================================================
+9. White Balance
+================================================================================
+
+  Color Temperature (Kelvin):
+    MXF: FujiFilm:ColorTemperature タグから取得 (5600K 等)
+    MOV: GFX100 II は Kelvin 数値タグなし (ExifTool -u -U で全スキャン済、
+         HW 仕様で記録なし)
+
+  White Balance モード名:
+    "Kelvin" / "Auto" / "Custom" 等のモード名は WhiteBalance タグから
+    取得できるが、DaVinci Resolve Inspector の "White Balance Tint" 欄には
+    書き込まない (Tint 欄は本来 R-G 軸のオフセット用、モード名を入れると
+    意味的に誤り)。STANDARD_FIELD_MAP から除外している。
+
+================================================================================
+10. Firmware バージョン
+================================================================================
+
+  MXF (GFX ETERNA 55): IFD0:Software → "v1.10" 等の文字列
+  MOV (GFX100 II)    : IFD0:Software / QuickTime:Software に値なし
+                   → FujiFilm:Version タグ ("0130" のような 4 桁数値文字列)
+                     にフォールバックして "1.30" 形式に整形
+                   3 段チェーン: IFD0:Software → QuickTime:Software →
+                                  FujiFilm:Version
+
+================================================================================
+11. 記録されない項目 (カードに存在しない項目)
+================================================================================
+
+以下は実機 + 公式マニュアル + 全カード走査 (MXF ヘッダ・本編・末尾・
+MEDIADATA / MRI / 全 IFD タグ / Proxy MOV udta/free 全 atom) で確認した、
+カードに書かれていない項目:
+
+  1. 撮影時 Monitor LUT 名
+     公式マニュアル "The LUTs will not be applied to the outputs to
+     which CLEAN is set." で CLEAN=LUT 未適用 log 素データを確認
+
+  2. AF サブモード細分
+     mediainfo の AutoFocusSensingAreaSetting で AF-S と AF-C 系の
+     2 値だけ識別可能、カメラメニューの 4 モード細分はカードに
+     記録されない
+
+  3. GenLock 状態
+  4. フレーム間 NR AUTO
+  5. D-Range 優先
+     これら 3 つはカメラ側がカードに書いていない (FUJIFILM 独自データ
+     全走査 + mediainfo + Apple ProApps Customcolor すべて差分なし)
+
+  6. GFX100 II MOV の取り残し項目 (機種仕様):
+     - Color Temperature (Kelvin 数値タグなし)
+     - Focus Position (フォーカス距離タグなし)
+     - AF Area Setting (AF タグなし)
+     - Color Range (Full/Limited 宣言なし)
+     - Internal ND (GFX100 II 本体に内蔵 ND ホイールなし)
+
+  7. ND の 0.015 刻み → セクション 8 参照
+
+================================================================================
+12. DaVinci Resolve 連携の注意事項
+================================================================================
+
+  DaVinci Resolve Python.framework 要求:
+    /Library/Frameworks/Python.framework/ (python.org 版) が必須。
+    Homebrew Python は認識されない
+
+  スクリプトメニュー配置:
+    Workspace → Scripts は Comp/ (Fusion ページ専用) と Edit/ 等の
+    ページ別フォルダがある。一般使用は Edit/ 配置とする
+
+  SetMetadata の挙動:
+    1. SetMetadata("key", value) は事前定義された標準フィールドにしか
+       書き込めない
+    2. Project Settings → Metadata → Custom Metadata で事前登録した
+       独自フィールド名なら書き込める
+    3. dict 一括書き込み SetMetadata({key: val, ...}) も Custom 対応
+    4. 標準フィールドと同名の Custom フィールド名は標準側に吸い込まれて
+       Custom 側が反映されない
+
+  Custom Field 名のリネーム必須 5 項目 (標準衝突回避):
+    ISO          → ISO Sensitivity
+    Shutter Speed → Shutter
+    Camera Firmware → Firmware
+    Date Recorded → Capture Date
+    ND Filter     → Internal ND     (機種特性として連続可変 ND を反映)
+
+  ユーザー側で Project Settings → Metadata → Custom Metadata に
+  20 項目を手動登録する必要がある:
+    Look / Recording Format / Camera Model / Lens Model /
+    ISO Sensitivity / Aperture / Shutter / Color Temperature /
+    Focal Length / Focus Position / Camera Serial / Firmware /
+    Capture Date / Internal ND / AF Area Setting / Sharpness /
+    Noise Reduction / Peripheral Lighting / Image Stabilization /
+    Color Range
+
+================================================================================
+13. ビルド・配布の注意事項
+================================================================================
+
+  PyInstaller の出力先:
+    クラウド同期フォルダ配下に書かない (同期に巻き込まれる)。
+    SIDECAR_BUILD_OUT env で上書き可、デフォルト ~/Build/Sidecar Generator/
+
+  Finder からのダブルクリック起動時の locale:
+    LANG / LC_ALL が未設定で C ロケール扱いになり、mediainfo の
+    JSON 出力で日本語パスが UTF-8 化けする。
+    gui.py:main() 冒頭で os.environ.setdefault("LANG"/"LC_ALL",
+    "en_US.UTF-8") を実行して subprocess に継承させる。
+    加えて subprocess の出力は bytes 受けて errors="replace" で
+    defensive にデコードする。
+
+  同梱バイナリ:
+    ExifTool 13.58 (Perl)、ffprobe 7.1 arm64 (static)、
+    MediaInfo CLI 26.05 universal
+    すべて自己完結配布版を採用 (Homebrew dylib リライト回避)
+
+================================================================================
+14. Atomos ProRes RAW 外部収録の色系統・メタデータ実体
+   (GFX ETERNA 55 → HDMI → Atomos NINJA TX)
+================================================================================
+
+  題材: Atomos NINJA TX で外部収録した ProRes RAW クリップ。
+  ルックがどの段でどう出るか・メタデータの実体を実機検証した結果。
+
+  【取得できる色メタは 3 つだけ】
+    com.atomos.raw.intermediate_oetf  = FLog2   (RAW 中間ワーキング)
+    com.atomos.raw.intermediate_gamut = Bt2020
+    com.atomos.hdr.monitormode        = Rec709   (モニタモード)
+    → FujiFilm MakerNote の現像系 (FilmSim / トーン / シャープネス / NR /
+      フォーカス / レンズ詳細) は外部収録には乗らず欠落する。
+      内部 MXF/MOV より情報量はむしろ少ない (FUJIFILM 現像値の受け渡しには
+      素材として劣る)。
+
+  【標準色タグは存在しない (三者一致)】
+    ・QuickTime インスペクタ = 原色/転送/マトリクス/コードポイント 全て「タグなし」
+    ・ffprobe / exiftool / mediainfo = color_* すべて unknown
+    ・moov の mdta 色キー走査 = 0 件
+    ・標準 colr の "1-1-1" 形式 (primaries-transfer-matrix。Rec.709=1-1-1 /
+      Rec.2020 HLG なら 9-18-9) も入っていない
+    ・moov 内の "HLG"/"B67" 文字列は mdat (圧縮フレーム本体) 内の偶発バイト一致
+      = 誤検出 (offset 387-388M = mdat 領域)。構造化タグではない
+
+  【DaVinci Resolve の HLG 判定はファイル由来でない】
+    ・DaVinci Resolve 21 はこのクリップを Input Color Space = Rec.2020 (Scene) /
+      Input Gamma = ARIB STD-B67 HLG と判定するが、ファイルのタグ由来ではなく
+      DaVinci Resolve 側の入力解釈 (既定割り当て)。「ProRes RAW なら常に HLG 判定」は
+      n=1 のため一般化しない
+    ・QuickTime Player は ProRes RAW を再生 (デコード) はできるが色タグは
+      「タグなし」= 解析しない。汎用 CLI が読めないのは「Apple 製か否か」でなく
+      ProRes RAW コーデック/SDK を持つかの差
+
+  【各段の表示ルックは独立 (3 系統が同時進行)】
+    ・カメラ HDMI 出力 = リニア RAW (ルックなし。NINJA Input: Gamma=Linear /
+      Gamut=Fujifilm RAW / OUT=ATOMOS RAW / LOOK Non)
+    ・ETERNA 付属 LCD = PROVIA/Standard フィルムシミュレーション (画面表記 "STD"、
+      LOOK None)。Rec.709 ビューイング LUT ではない
+    ・Atomos NINJA TX 画面 = PQ / Rec709 のモニタ変換 (ビューイング)
+    ・記録 ProRes RAW = 実体はリニア RAW。どのモニタ表示も RAW には焼かれない
+
+  【ETERNA 仕様確認 (公式マニュアル)】
+    ・LCD/出力ガンマ選択肢は FILM SIMULATION / F-Log2 / F-Log2 C / F-Log / HLG のみ。
+      「BT.709」「STD」という表示ガンマ項目は存在しない
+      → 画面の [STD] は表示ガンマでなくフィルムシミュレーション (PROVIA/Standard)
+    ・「Look」は LUT を適用するか否かの軸 (LCD のみ / 全出力 / 適用なし)。
+      "LOOK: Non" = LUT 不適用
+
+  【実装との関係】
+    ・本素材は _is_atomos_prores_raw / _map_atomos_prores_raw により
+      ProApps/RDD18/Atomos 名前空間から model/ISO/F/シャッター角/WB/レンズ/gamma/gamut
+      を取得する。develop_fujifilm 等は外部収録に無く null = 仕様
+
+================================================================================
+15. 参照ドキュメント
+================================================================================
+
+  公開規格:
+    SMPTE RDD 18:2021 — https://pub.smpte.org/pub/rdd18/rdd18-2021.pdf
+    EBU TECH 3349    — https://tech.ebu.ch/docs/tech/tech3349.pdf
+    SMPTE Metadata Registers
+      https://registry.smpte-ra.org/view/published/elements_by_group_view.html
+
+  他社シネカメラ MXF 仕様:
+    ARRI MXF/ProRes Metadata Specification 3.0
+      https://www.arri.com/resource/blob/223768/21fbcf5308b408dccc485db986b37ab5/
+      2020-11-arri-mxfprores-metadata-specification-3-0-0-10-en-data.pdf
+
+  FUJIFILM 公式:
+    GFX ETERNA 55 firmware downloads
+      http://www.fujifilm-x.com/global/support/download/firmware/cameras/gfx-eterna-55/
